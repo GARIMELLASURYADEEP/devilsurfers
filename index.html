@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Subway Surfers: Pro Edition</title>
+    <style>
+        body { margin: 0; background: #000; overflow: hidden; font-family: 'Arial Black', sans-serif; }
+        #ui-layer { position: absolute; top: 0; width: 100%; height: 100%; pointer-events: none; color: #fff; }
+        #score-board { position: absolute; top: 30px; left: 50%; transform: translateX(-50%); font-size: 50px; text-shadow: 4px 4px #f0f; }
+        #powerup-timer { position: absolute; bottom: 50px; left: 50%; transform: translateX(-50%); color: #0ff; font-size: 20px; display: none; }
+        #instructions { position: absolute; top: 20px; left: 20px; font-size: 12px; color: #aaa; }
+    </style>
+</head>
+<body>
+    <div id="ui-layer">
+        <div id="score-board">00000</div>
+        <div id="powerup-timer">SURFBOARD ACTIVE: 15s</div>
+        <div id="instructions">
+            A/D: MOVE | SPACE: JUMP | DBL-CLICK: HOVERBOARD
+        </div>
+    </div>
+
+    <script type="importmap">
+        { "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+
+        /** * 1. TEXTURE GENERATOR ENGINE 
+         * Generates realistic textures locally without needing external images
+         */
+        const TextureGen = {
+            createRoad() {
+                const canvas = document.createElement('canvas');
+                canvas.width = 512; canvas.height = 512;
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#222'; ctx.fillRect(0,0,512,512);
+                ctx.strokeStyle = '#555'; ctx.lineWidth = 10;
+                for(let i=0; i<10; i++) ctx.strokeRect(i*60, 0, 2, 512); // Pavement lines
+                return new THREE.CanvasTexture(canvas);
+            },
+            createTrack() {
+                const canvas = document.createElement('canvas');
+                canvas.width = 256; canvas.height = 256;
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#3a2a1a'; ctx.fillRect(0,0,256,256); // Wood sleepers
+                ctx.fillStyle = '#777'; ctx.fillRect(20, 0, 15, 256); ctx.fillRect(220, 0, 15, 256); // Steel rails
+                const tex = new THREE.CanvasTexture(canvas);
+                tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(1, 10);
+                return tex;
+            }
+        };
+
+        /** * 2. CORE GAME CLASS 
+         * Encapsulates logic for Player, Chaser, NPCs, and World
+         */
+        class SubwaySurfersGame {
+            constructor() {
+                this.init();
+                this.setupEnvironment();
+                this.createPlayer();
+                this.createChaser();
+                this.bindInputs();
+                this.loop();
+            }
+
+            init() {
+                this.scene = new THREE.Scene();
+                this.scene.background = new THREE.Color(0x87ceeb);
+                this.scene.fog = new THREE.FogExp2(0x87ceeb, 0.02);
+
+                this.camera = new THREE.PerspectiveCamera(65, window.innerWidth/window.innerHeight, 0.1, 1000);
+                this.renderer = new THREE.WebGLRenderer({ antialias: true });
+                this.renderer.setSize(window.innerWidth, window.innerHeight);
+                this.renderer.shadowMap.enabled = true;
+                document.body.appendChild(this.renderer.domElement);
+
+                this.lights = [
+                    new THREE.AmbientLight(0xffffff, 0.8),
+                    new THREE.DirectionalLight(0xffffff, 1.5)
+                ];
+                this.lights[1].position.set(10, 20, 10);
+                this.lights[1].castShadow = true;
+                this.scene.add(...this.lights);
+
+                this.clock = new THREE.Clock();
+                this.score = 0;
+                this.laneWidth = 4;
+                this.currentLane = 1; // 0, 1, 2
+                this.isBoardActive = false;
+                this.boardTime = 0;
+            }
+
+            setupEnvironment() {
+                // Infinite Track
+                const trackGeo = new THREE.PlaneGeometry(15, 2000);
+                const trackMat = new THREE.MeshStandardMaterial({ map: TextureGen.createTrack() });
+                this.track = new THREE.Mesh(trackGeo, trackMat);
+                this.track.rotation.x = -Math.PI/2;
+                this.track.receiveShadow = true;
+                this.scene.add(this.track);
+
+                // City Buildings Pool
+                this.buildings = [];
+                for(let i=0; i<60; i++) {
+                    const h = 10 + Math.random()*40;
+                    const b = new THREE.Mesh(
+                        new THREE.BoxGeometry(10, h, 10),
+                        new THREE.MeshStandardMaterial({ color: 0x444466 })
+                    );
+                    b.position.set(i%2==0 ? -18 : 18, h/2, -i*20);
+                    this.scene.add(b);
+                    this.buildings.push(b);
+                }
+
+                this.obstacles = [];
+            }
+
+            createPlayer() {
+                this.player = new THREE.Group();
+                const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.5, 1.2, 4, 8), new THREE.MeshStandardMaterial({color:0xffcc00}));
+                body.castShadow = true;
+                this.player.add(body);
+
+                this.hoverboard = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.2, 3), new THREE.MeshStandardMaterial({color:0x00ffff}));
+                this.hoverboard.position.y = -0.8;
+                this.hoverboard.visible = false;
+                this.player.add(this.hoverboard);
+
+                this.player.position.y = 1.2;
+                this.scene.add(this.player);
+
+                this.playerState = { x: 0, vVel: 0, isJumping: false };
+            }
+
+            createChaser() {
+                // The Man and Dog chasing
+                this.inspector = new THREE.Mesh(new THREE.BoxGeometry(1, 2, 0.8), new THREE.MeshStandardMaterial({color:0xff0000}));
+                this.dog = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 1), new THREE.MeshStandardMaterial({color:0x8B4513}));
+                this.scene.add(this.inspector, this.dog);
+            }
+
+            bindInputs() {
+                window.addEventListener('keydown', (e) => {
+                    if(e.code === 'KeyA' && this.currentLane > 0) this.currentLane--;
+                    if(e.code === 'KeyD' && this.currentLane < 2) this.currentLane++;
+                    if(e.code === 'Space' && !this.playerState.isJumping) {
+                        this.playerState.isJumping = true;
+                        this.playerState.vVel = 0.4;
+                    }
+                });
+
+                window.addEventListener('dblclick', () => this.activateHoverboard());
+            }
+
+            activateHoverboard() {
+                if(this.isBoardActive) return;
+                this.isBoardActive = true;
+                this.boardTime = 15;
+                this.hoverboard.visible = true;
+                document.getElementById('powerup-timer').style.display = 'block';
+            }
+
+            spawnObstacle() {
+                if(Math.random() > 0.05) return;
+                const type = Math.random() > 0.5 ? 'jump' : 'side';
+                const geo = type === 'jump' ? new THREE.BoxGeometry(3, 1.5, 1) : new THREE.BoxGeometry(3, 4, 2);
+                const obs = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({color:0xff4400}));
+                obs.position.set((Math.floor(Math.random()*3)-1)*this.laneWidth, type==='jump'?0.75:2, -100);
+                this.scene.add(obs);
+                this.obstacles.push(obs);
+            }
+
+            update(delta) {
+                // 1. Player Physics & Lane Movement
+                const targetX = (this.currentLane - 1) * this.laneWidth;
+                this.player.position.x += (targetX - this.player.position.x) * 0.2;
+
+                if(this.playerState.isJumping) {
+                    this.player.position.y += this.playerState.vVel;
+                    this.playerState.vVel -= 0.02;
+                    if(this.player.position.y <= 1.2) {
+                        this.player.position.y = 1.2;
+                        this.playerState.isJumping = false;
+                    }
+                }
+
+                // 2. Chaser Follow Logic
+                this.inspector.position.x += (this.player.position.x - this.inspector.position.x) * 0.1;
+                this.inspector.position.z = 10 + Math.sin(Date.now()*0.005);
+                this.dog.position.set(this.inspector.position.x + 1.2, 0.4, 11);
+
+                // 3. Move World & Obstacles
+                const speed = 0.8;
+                this.track.material.map.offset.y -= speed * 0.05;
+
+                this.buildings.forEach(b => {
+                    b.position.z += speed;
+                    if(b.position.z > 20) b.position.z = -200;
+                });
+
+                for(let i=this.obstacles.length-1; i>=0; i--) {
+                    this.obstacles[i].position.z += speed;
+                    // Collision check
+                    if(this.player.position.distanceTo(this.obstacles[i].position) < 2) {
+                        if(this.isBoardActive) {
+                            this.scene.remove(this.obstacles[i]);
+                            this.obstacles.splice(i, 1);
+                        } else {
+                            location.reload(); // Simple Reset
+                        }
+                    }
+                }
+
+                // 4. Powerup Timer
+                if(this.isBoardActive) {
+                    this.boardTime -= delta;
+                    document.getElementById('powerup-timer').innerText = `SURFBOARD: ${Math.ceil(this.boardTime)}s`;
+                    if(this.boardTime <= 0) {
+                        this.isBoardActive = false;
+                        this.hoverboard.visible = false;
+                        document.getElementById('powerup-timer').style.display = 'none';
+                    }
+                }
+
+                this.spawnObstacle();
+                this.score++;
+                document.getElementById('score-board').innerText = String(this.score).padStart(5, '0');
+                
+                this.camera.position.lerp(new THREE.Vector3(this.player.position.x*0.5, 6, 12), 0.1);
+                this.camera.lookAt(0, 2, -10);
+            }
+
+            loop() {
+                const delta = this.clock.getDelta();
+                this.update(delta);
+                this.renderer.render(this.scene, this.camera);
+                requestAnimationFrame(() => this.loop());
+            }
+        }
+
+        new SubwaySurfersGame();
+    </script>
+</body>
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Subway Runner — Enhanced</title>
+        <meta name="description" content="Enhanced Three.js infinite runner prototype with advanced systems." />
+        <style>
+            html,body{height:100%;margin:0}
+            #overlay{position:fixed;left:0;top:0;padding:12px;color:#fff;font-family:Inter,system-ui,Arial;background:linear-gradient(90deg,rgba(0,0,0,0.35),transparent);z-index:50}
+            #loading{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);color:#fff;font-family:Inter,Arial}
+        </style>
+    </head>
+    <body>
+        <div id="overlay">Press WASD / Arrow keys to move • Space to jump • Shift to boost</div>
+        <div id="loading">Loading assets... <span id="progress">0%</span></div>
+        <script type="module" src="./src/main.js"></script>
+    </body>
+</html>
